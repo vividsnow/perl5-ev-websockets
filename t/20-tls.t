@@ -1,10 +1,10 @@
 use strict;
 use warnings;
 use Test::More;
-use POSIX ();
 use File::Temp ();
 use EV;
 use EV::Websockets;
+delete @ENV{qw(http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY)}; # ignore ambient proxy env (tests use localhost)
 
 EV::Websockets::_set_debug(1) if $ENV{EV_WS_DEBUG};
 
@@ -78,5 +78,3 @@ is($cli_msg, "echo:hello tls",        "client received echo over TLS");
 ok($closed,                             "close completed");
 
 done_testing;
-
-POSIX::_exit(Test::More->builder->is_passing ? 0 : 1);

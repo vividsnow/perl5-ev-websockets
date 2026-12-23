@@ -1,9 +1,9 @@
 use strict;
 use warnings;
 use Test::More;
-use POSIX ();
 use EV;
 use EV::Websockets;
+delete @ENV{qw(http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY)}; # ignore ambient proxy env (tests use localhost)
 
 EV::Websockets::_set_debug(1) if $ENV{EV_WS_DEBUG};
 
@@ -96,7 +96,7 @@ EV::Websockets::_set_debug(1) if $ENV{EV_WS_DEBUG};
     my ($got_error, $error_msg);
 
     my $conn = $ctx->connect(
-        url             => "ws://10.255.255.1:9999",
+        url             => "ws://192.0.2.1:9999",
         connect_timeout => 0.5,
         on_connect => sub { },
         on_error   => sub {
@@ -113,6 +113,7 @@ EV::Websockets::_set_debug(1) if $ENV{EV_WS_DEBUG};
     ok($got_error, "on_error fired for connect_timeout");
     like($error_msg || '', qr/connect timeout|timeout|error/i,
          "error message mentions timeout (got: " . ($error_msg // 'undef') . ")");
+    like($error_msg // '', qr/192\.0\.2\.1/, 'timeout names the host it could not reach');
 }
 
 # 4. get_protocol happy path -- negotiated subprotocol
@@ -329,12 +330,25 @@ SKIP: {
     ok(!$@, "no error setting protocol on listen()");
 }
 
-# 9. X-Forwarded-For -- requires proxy, skip
-SKIP: {
-    skip "X-Forwarded-For test requires proxy setup", 1;
-    ok(0, "placeholder");
+# 9. X-Forwarded-For round-trips from client headers to server on_connect
+{
+    my $ctx = EV::Websockets::Context->new();
+    my $seen;
+    my $port = $ctx->listen(
+        port => 0,
+        on_connect => sub { my ($c, $h) = @_; $seen = $h->{'X-Forwarded-For'}; EV::break },
+        on_message => sub { }, on_close => sub { },
+    );
+    my $cli = $ctx->connect(
+        url     => "ws://127.0.0.1:$port",
+        headers => { 'X-Forwarded-For' => '9.9.9.9' },
+        on_connect => sub { }, on_message => sub { },
+        on_close   => sub { }, on_error => sub { EV::break },
+    );
+    my $to = EV::timer(5, 0, sub { diag "Timeout!"; EV::break });
+    EV::run;
+
+    is($seen, '9.9.9.9', "server on_connect sees X-Forwarded-For");
 }
 
 done_testing;
-
-POSIX::_exit(Test::More->builder->is_passing ? 0 : 1);

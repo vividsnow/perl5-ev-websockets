@@ -7,6 +7,8 @@ use Time::HiRes qw(time);
 use EV;
 use EV::Websockets;
 
+delete @ENV{qw(http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY)};
+
 my $ROUNDS = $ARGV[0] || 1000;
 my $PAYLOAD = "x" x 64;
 
@@ -103,7 +105,6 @@ sub bench_evx {
     });
 
     my $ctx = EV::Websockets::Context->new();
-    $ctx->listen(port => 0, on_connect => sub {}, on_message => sub {});
 
     $k{c} = $ctx->connect(
         url => "ws://127.0.0.1:$port",

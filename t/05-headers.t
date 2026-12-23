@@ -3,6 +3,7 @@ use warnings;
 use Test::More;
 use EV;
 use EV::Websockets;
+delete @ENV{qw(http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY)}; # ignore ambient proxy env (tests use localhost)
 use AnyEvent;
 use AnyEvent::Socket;
 use AnyEvent::Handle;
@@ -54,5 +55,18 @@ my $t = EV::timer(2, 0, sub { $raw_server_cv->send; });
 $raw_server_cv->recv;
 
 ok($headers_ok, 'Custom header was sent');
+
+# Ref header values would ship as "ARRAY(0x..)"; the options croak instead.
+{
+    my $ctx = EV::Websockets::Context->new();
+    my $e1 = do { local $@;
+        eval { $ctx->connect(url => "ws://127.0.0.1:1/",
+            headers => { 'X-Ref' => [] }, on_error => sub {}) }; $@ };
+    like($e1, qr/not a reference/, 'connect(headers => ref value) croaks');
+    my $e2 = do { local $@;
+        eval { $ctx->listen(port => 0, headers => { 'X-Ref' => {} },
+            on_message => sub {}) }; $@ };
+    like($e2, qr/not a reference/, 'listen(headers => ref value) croaks');
+}
 
 done_testing;
