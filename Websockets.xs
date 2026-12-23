@@ -60,6 +60,8 @@ struct ev_ws_fd_s {
 typedef struct ev_ws_send_s {
     struct ev_ws_send_s* next;
     size_t len;
+    size_t sent;
+    size_t piece;    /* being written after sent */
     enum lws_write_protocol write_mode;
     char data[1]; /* C89-compatible flexible array; LWS_PRE + payload */
 } ev_ws_send_t;
@@ -124,9 +126,9 @@ struct ev_ws_conn_s {
     /* Send queue */
     ev_ws_send_t* send_head;
     ev_ws_send_t* send_tail;
-    size_t send_queue_bytes; /* includes writing */
-    size_t writing;          /* last message given to lws, until it is out */
-    int drain_due;           /* something was sent since the last on_drain */
+    size_t send_queue_bytes;
+    int writing;     /* lws has a piece of send_head and may still read it */
+    int drain_due;   /* something was sent since the last on_drain */
 
     /* Adopted handle, until register_adoption() hands it to the wsi */
     SV* adopted_fh;
@@ -155,7 +157,7 @@ struct ev_ws_conn_s {
     int connect_timed_out; /* timeout already reported; later error/close
                               from the requested kill are not re-emitted */
     int paused;      /* by pause_recv; applied at ESTABLISHED if set earlier */
-    double validated; /* loop time of the last refresh by received data */
+    double validated; /* loop time of the last confirm_alive() */
 
     /* Peer's close code/reason, stashed on WS_PEER_INITIATED_CLOSE (CLOSED
        itself carries none) and delivered to on_close */
@@ -172,8 +174,10 @@ static ev_ws_conn_t destroyed_conn;
 
 #define EV_WS_PROTOCOL_NAME "ev-websockets"
 
-#define RECV_BUF_KEEP 65536      /* a larger receive buffer is not kept */
+#define RECV_BUF_KEEP 1048576    /* a larger receive buffer is not kept */
 #define VALIDITY_REFRESH 15      /* s; lws pings after 40 and hangs up after 50 */
+#define SEND_PIECE 262144        /* longer messages go out in fragments: lws 5.1
+                                    refuses to buffer more than 2 MB */
 
 /* Extensions support (compression) */
 #ifdef LWS_HAS_EXTENSIONS
@@ -873,6 +877,16 @@ static void free_server_svs(ev_ws_server_t* srv) {
     }
 }
 
+/* lws counts only a PONG as life, and that can be stuck behind a long
+   transfer in either direction: let progress count as well. */
+static void confirm_alive(ev_ws_conn_t* conn) {
+    double now = ev_now(conn->loop);
+    if (now - conn->validated > VALIDITY_REFRESH) {
+        conn->validated = now;
+        lws_validity_confirmed(conn->wsi);
+    }
+}
+
 /* Stop reading. The peer's PONGs go unread too, so keep telling lws that the
    connection is alive, or it hangs up; repeated from LWS_CALLBACK_TIMER. */
 static void hold_recv(ev_ws_conn_t* conn) {
@@ -888,7 +902,22 @@ static void free_send_queue(ev_ws_conn_t* conn) {
         Safefree(send);
     }
     conn->send_tail = NULL;
-    conn->send_queue_bytes = conn->writing = 0;
+    conn->send_queue_bytes = 0;
+    conn->writing = 0;
+}
+
+/* lws is done with the piece it was given */
+static void piece_written(ev_ws_conn_t* conn) {
+    ev_ws_send_t* send = conn->send_head;
+    conn->writing = 0;
+    conn->send_queue_bytes -= send->piece;
+    send->sent += send->piece;
+    if (send->sent == send->len) {
+        conn->send_head = send->next;
+        if (conn->send_head == NULL)
+            conn->send_tail = NULL;
+        Safefree(send);
+    }
 }
 
 /* Free a connection's resources (not the struct itself) */
@@ -974,6 +1003,7 @@ static void queue_send(ev_ws_conn_t* conn, const char* data, size_t len, enum lw
         memcpy(send->data + LWS_PRE, data, len);
     }
     send->len = len;
+    send->sent = 0;
     send->write_mode = write_mode;
     send->next = NULL;
 
@@ -1391,14 +1421,10 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                 int is_binary = lws_frame_is_binary(wsi);
                 DEBUG_LOG("Received data (reason %d): len=%zu final=%d binary=%d", (int)reason, len, is_final, is_binary);
 
-                /* lws counts only a PONG as life, and none can arrive in the
-                   middle of a long frame. Not while sends are pending: a peer
-                   that never reads must still time out. */
-                if (ctx && !conn->closing && conn->send_queue_bytes == 0 &&
-                    ev_now(ctx->loop) - conn->validated > VALIDITY_REFRESH) {
-                    conn->validated = ev_now(ctx->loop);
-                    lws_validity_confirmed(wsi);
-                }
+                /* Not while sends are pending: a peer that never reads must
+                   still time out. */
+                if (!conn->closing && conn->send_queue_bytes == 0)
+                    confirm_alive(conn);
 
                 if (lws_is_first_fragment(wsi)) {
                     /* A new message begins. If a completed message is still
@@ -1485,13 +1511,25 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
             if (conn && conn->magic == EV_WS_CONN_MAGIC && !conn->aborted) {
                 ev_ws_send_t* send;
                 int n;
-                /* lws calls back only once it has flushed what it buffered */
-                conn->send_queue_bytes -= conn->writing;
-                conn->writing = 0;
-                while (conn->send_head) {
-                    send = conn->send_head;
-                    DEBUG_LOG("Writing data: len=%zu mode=%d", send->len, (int)send->write_mode);
-                    n = lws_write(wsi, (unsigned char*)send->data + LWS_PRE, send->len, send->write_mode);
+                /* lws calls back only once it has compressed and flushed all
+                   it was given */
+                if (conn->writing) {
+                    piece_written(conn);
+                    confirm_alive(conn);
+                }
+                while ((send = conn->send_head)) {
+                    int mode = (int)send->write_mode;
+                    if (send->sent)
+                        mode = LWS_WRITE_CONTINUATION | (mode & LWS_WRITE_NO_FIN);
+                    send->piece = send->len - send->sent;
+                    if (send->piece > SEND_PIECE) {
+                        send->piece = SEND_PIECE;
+                        mode |= LWS_WRITE_NO_FIN;
+                    }
+                    DEBUG_LOG("Writing data: len=%zu mode=%d", send->piece, mode);
+                    conn->writing = 1;
+                    n = lws_write(wsi, (unsigned char*)send->data + LWS_PRE + send->sent,
+                                  send->piece, (enum lws_write_protocol)mode);
 
                     if (n < 0) {
                         /* Stay attached: -1 makes lws close the wsi, and
@@ -1503,21 +1541,13 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                         return -1;
                     }
 
-                    conn->send_head = send->next;
-                    if (conn->send_head == NULL) {
-                        conn->send_tail = NULL;
-                    }
-                    conn->writing = send->len;
-                    Safefree(send);
-
-                    /* Choked: lws may hold the rest of the message, and
-                       closing now would lose it and the Close frame. */
+                    /* Choked: lws may hold the rest of the piece, and closing
+                       now would lose it and the Close frame. */
                     if (lws_send_pipe_choked(wsi)) {
                         lws_callback_on_writable(wsi);
                         return 0;
                     }
-                    conn->send_queue_bytes -= conn->writing;
-                    conn->writing = 0;
+                    piece_written(conn);
                 }
                 if (conn->closing) {
                     DEBUG_LOG("Closing connection via writeable callback");
@@ -1567,8 +1597,8 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                 }
                 conn->peer_close_seen = 1;
                 /* lws 5.1 can wait 15 s for the peer to hang up before CLOSED.
-                   Take no more data, once a message that came along is
-                   delivered and perhaps answered. */
+                   Take no more data; first deliver a message that came along,
+                   as its handler may call send(). */
                 conn_ref(conn);
                 if (conn->recv_complete && !conn->aborted)
                     deliver_message(conn);
@@ -1893,6 +1923,7 @@ CODE:
             lws_set_wsi_user(conn->wsi, NULL);
             conn->wsi = NULL;
         }
+        free_send_queue(conn);
         conn_unref(conn); /* drop wsi ref — may free conn */
     }
     self->connections = NULL;
@@ -2202,8 +2233,7 @@ CODE:
     conn_unref(RETVAL); /* drop sentinel */
 
     if (connect_timeout > 0) {
-        /* Count from now, not from when the loop last looked at the clock */
-        connect_timeout += ev_time() - ev_now(self->loop);
+        ev_now_update(self->loop); /* or busy time before the call would count */
         ev_timer_init(&RETVAL->connect_timer, connect_timeout_cb, connect_timeout, 0.);
         RETVAL->connect_timer.data = (void*)RETVAL;
         ev_timer_start(self->loop, &RETVAL->connect_timer);

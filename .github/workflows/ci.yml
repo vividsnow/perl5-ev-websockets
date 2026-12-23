@@ -17,12 +17,12 @@ jobs:
 
     steps:
     - name: Checkout EV-Websockets
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         path: EV-Websockets
 
     - name: Checkout Alien-libwebsockets
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: ${{ github.repository_owner }}/perl5-alien-libwebsockets
         path: Alien-libwebsockets
@@ -100,12 +100,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout EV-Websockets
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         path: EV-Websockets
 
     - name: Checkout Alien-libwebsockets
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: ${{ github.repository_owner }}/perl5-alien-libwebsockets
         path: Alien-libwebsockets

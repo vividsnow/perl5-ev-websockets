@@ -68,6 +68,7 @@ t/38-write-failed.t
 t/39-adopt-lifecycle.t
 t/40-abort.t
 t/41-delivery.t
+t/42-compressed-send.t
 typemap
 Websockets.xs
 xt/author/autobahn.t

@@ -64,7 +64,7 @@ sub raw_peer {
 }
 
 # A peer that sends a message and a Close frame but keeps the socket open:
-# the message can still be answered, later sends croak.
+# send() works in the handler of that message, later calls croak.
 {
     my $ctx = EV::Websockets::Context->new;
     my ($srv, $answered, $after);
@@ -83,7 +83,7 @@ sub raw_peer {
     syswrite $peer, pack('CCN', 0x81, 0x82, 0) . 'hi'
         . pack('CCNn', 0x88, 0x82, 0, 1000);
     run_for(10, sub { 0 });
-    ok($answered, 'a message that came with the Close can be answered');
+    ok($answered, 'send() does not croak for a message that came with the Close');
     like($after, qr/^clos(?:ing|ed)$/, 'the connection is not connected any more');
     ok(!eval { $srv->send("late"); 1 }, '... and takes no more data');
 }
@@ -109,6 +109,31 @@ for my $closer (qw(server client)) {
     is($close, '4001/bye', '... followed by the Close frame');
 }
 
+# Messages longer than lws 5.1 agrees to buffer, whole and as a user's fragments,
+# with messages before and after.
+{
+    my $ctx = EV::Websockets::Context->new;
+    my $long = join '', map { pack 'N', $_ * 2654435761 % 4294967296 } 1 .. 750_000;
+    my (@got, $keep);
+    my $port = $ctx->listen(port => 0,
+        on_connect => sub { $keep = $_[0] },
+        on_message => sub { $_[0]->send_binary($_[1]) });
+    my $conn = $ctx->connect(url => "ws://127.0.0.1:$port/",
+        on_connect => sub {
+            my ($c) = @_;
+            $c->send_binary("first");
+            $c->send_binary($long);
+            $c->send_fragment($long, 1, 0);
+            $c->send_fragment($long, 1, 1);
+            $c->send_binary("last");
+        },
+        on_message => sub { push @got, $_[1] });
+    run_for(30, sub { @got == 4 });
+    is_deeply([map length, @got], [5, 3_000_000, 6_000_000, 4], 'long messages arrive');
+    ok($got[0] eq 'first' && $got[1] eq $long && $got[2] eq $long . $long && $got[3] eq 'last',
+        '... unchanged and in order');
+}
+
 # Neither on_drain nor send_queue_size may run ahead of a slow peer.
 {
     my $ctx = EV::Websockets::Context->new;
@@ -120,7 +145,7 @@ for my $closer (qw(server client)) {
     my $peer = raw_peer($port);
     run_for(0.3, sub { 0 });
     is($drained, 0, 'no on_drain while the peer has not read the message');
-    is($srv->send_queue_size, $len, '... which still counts as queued');
+    cmp_ok($srv->send_queue_size, '>', 0, '... which still counts as queued');
     my $read = 0;
     my $r = EV::io($peer, EV::READ, sub { $read += sysread($peer, my $buf, 1 << 20) || 0 });
     run_for(20, sub { $read >= $len && $drained });
@@ -139,6 +164,12 @@ for my $closer (qw(server client)) {
     $srv->abort;
     run_for(10, sub { defined $left });
     is($left, 0, 'send_queue_size is 0 on a closed connection');
+
+    $peer = raw_peer($port);
+    run_for(0.2, sub { 0 });
+    cmp_ok($srv->send_queue_size, '>', 0, 'data is queued');
+    undef $ctx;
+    is($srv->send_queue_size, 0, '... and gone with the context');
 }
 
 # connect_timeout counts from the call, not from the last loop iteration.

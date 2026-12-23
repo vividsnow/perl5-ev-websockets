@@ -11,7 +11,8 @@ Revision history for EV::Websockets
           check), and connect errors name the URL
         - close() after a message over 64 KB no longer loses data or the Close
           frame; on_drain and send_queue_size count data still being written
-        - Paused connections and slow uploads are not dropped after 50 seconds
+        - Long messages sent over a compressed connection are no longer damaged
+        - Paused connections and slow transfers are not dropped after 50 seconds
         - Fixes for callbacks reusing one variable, event loops nested in
           on_message, connect timeouts, libwebsockets 5.1, and destroying a
           context or connection explicitly or from a callback
