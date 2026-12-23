@@ -8,13 +8,13 @@ use AnyEvent;
 use AnyEvent::Socket;
 use AnyEvent::WebSocket::Server;
 
-my $port = 16345 + int(rand(1000));
+my $port;
 my $cv = AnyEvent->condvar;
 my %server_conns;
 
 # Use robust AnyEvent::WebSocket::Server for data tests
 my $server = AnyEvent::WebSocket::Server->new;
-my $tcp_server = tcp_server undef, $port, sub {
+my $tcp_server = tcp_server undef, 0, sub {
     my ($fh) = @_;
     $server->establish($fh)->cb(sub {
         my $connection = eval { shift->recv };
@@ -27,7 +27,7 @@ my $tcp_server = tcp_server undef, $port, sub {
         });
         $connection->on(finish => sub { delete $server_conns{$id} });
     });
-};
+}, sub { $port = $_[2]; 0 };
 
 my $ctx = EV::Websockets::Context->new();
 my $conn;

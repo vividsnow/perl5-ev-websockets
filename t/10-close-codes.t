@@ -107,6 +107,7 @@ ok(!defined $ir, 'client-initiated: initiator has no reason');
         my $io; $io = EV::io($sock, EV::READ, sub {
             my $r = sysread($sock, my $chunk, 4096);
             $buf .= $chunk if defined $r && $r > 0;
+            if (defined $r && !$r) { $_[0]->stop; close $sock; return }
             return if $sent;
             if ($buf =~ /101/) {
                 $sent = 1;

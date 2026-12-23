@@ -65,7 +65,7 @@ sub bench_ev_websockets {
         on_close => sub { delete $k{c}; EV::break },
         on_error => sub { warn "EV::WS: $_[1]"; EV::break },
     );
-    EV::timer(30, 0, sub { EV::break });
+    my $limit = EV::timer(30, 0, sub { EV::break });
     EV::run;
     report("EV::Websockets", \@lat);
 }
@@ -122,7 +122,7 @@ sub bench_evx {
         on_close => sub { delete $k{c}; undef $sw; EV::break },
         on_error => sub { warn "EVx: $_[1]"; EV::break },
     );
-    EV::timer(30, 0, sub { EV::break });
+    my $limit = EV::timer(30, 0, sub { EV::break });
     EV::run;
     report("Net::WebSocket::EVx (server)", \@lat);
 }

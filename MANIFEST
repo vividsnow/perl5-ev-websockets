@@ -67,9 +67,11 @@ t/37-tls-verify-undef.t
 t/38-write-failed.t
 t/39-adopt-lifecycle.t
 t/40-abort.t
+t/41-delivery.t
 typemap
 Websockets.xs
 xt/author/autobahn.t
+xt/author/keepalive.t
 xt/author/kwalitee.t
 xt/author/leaks.t
 xt/author/pod-coverage.t

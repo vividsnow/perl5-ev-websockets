@@ -94,7 +94,8 @@ SKIP: {
     ok($@, 'binding a privileged port croaks');
     like($@, qr/permission denied/i, "privileged bind names its cause (got: $@)");
 
-    my $holder = IO::Socket::INET->new(LocalAddr => '127.0.0.1:0', Listen => 5,
+    # The wildcard address: BSD lets listen() share a port held on 127.0.0.1
+    my $holder = IO::Socket::INET->new(LocalAddr => '0.0.0.0:0', Listen => 5,
         Proto => 'tcp', ReuseAddr => 1) or die "setup: $!";
     my $q = eval { $ctx->listen(port => $holder->sockport, %cb) };
     ok($@, 'binding a held port croaks');

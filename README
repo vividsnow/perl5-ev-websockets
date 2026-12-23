@@ -152,9 +152,10 @@ CLASSES
             on_drain    => sub { my ($conn) = @_; ... },
         );
 
-    "protocol" sets the WebSocket subprotocol name advertised by the server
-    vhost. Subprotocol names must not contain CR or LF. The vhost name
-    "default" is reserved and will croak if used.
+    "protocol" is the only WebSocket subprotocol accepted: a client that
+    offers others but not this one is dropped, and without "protocol" so is
+    a client that offers any. Subprotocol names must not contain CR or LF.
+    The vhost name "default" is reserved and will croak if used.
 
     "ssl_cert" and "ssl_key" must be given together; supplying only one
     croaks rather than silently falling back to a plaintext listener. The
@@ -176,7 +177,8 @@ CLASSES
 
     $headers in "on_connect" is a hashref of client request headers (Path,
     Host, Origin, Cookie, Authorization, Sec-WebSocket-Protocol, User-Agent,
-    X-Forwarded-For). "Path" is the request URI (e.g., "/chat").
+    X-Forwarded-For). "Path" is the request path (e.g., "/chat"), without
+    the query string.
 
     "headers" is an optional hashref of headers to inject into the HTTP
     upgrade response (e.g., "Set-Cookie"). Names and values must not contain
@@ -195,8 +197,7 @@ CLASSES
     still exists). Conns still in "connecting" and conns already "closed"
     are omitted.
 
-        my @conns = $ctx->connections;
-        $_->send("broadcast!") for @conns;
+        $_->send("broadcast!") for grep { $_->is_connected } $ctx->connections;
 
    adopt(%options)
     Adopt an existing IO handle. "fh" must be a connected socket; any other
@@ -353,7 +354,8 @@ CLASSES
 
     "connecting" - TCP/TLS handshake or HTTP upgrade in progress
     "connected" - open and ready to send/receive
-    "closing" - close() or abort() has been called, or a write failed
+    "closing" - close() or abort() has been called, the peer has sent a
+    Close frame, or a write failed
     "closed" - the underlying wsi is gone but the Perl object is still alive
 
 DEBUGGING
@@ -414,7 +416,7 @@ BENCHMARKS
     Typical results on Linux (localhost, 1000 round-trips, 64-byte payload):
 
         EV::Websockets          ~10us avg,  ~97k msg/s  (C/libwebsockets)
-        Net::WebSocket::EVx     ~10us avg,  ~96k msg/s  (C/wslay)
+        Net::WebSocket::EVx     ~10us avg,  ~96k msg/s  (C/wslay, server only)
         Mojolicious             ~83us avg,  ~12k msg/s  (Pure Perl)
         Net::Async::WebSocket  ~141us avg,   ~7k msg/s  (Pure Perl)
 

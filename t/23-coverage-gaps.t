@@ -56,7 +56,6 @@ EV::Websockets::_set_debug(1) if $ENV{EV_WS_DEBUG};
 {
     my $ctx = EV::Websockets::Context->new();
     my $srv_close_fired = 0;
-    my $no_crash = 1;
     my %keep;
 
     my $port = $ctx->listen(
@@ -90,7 +89,6 @@ EV::Websockets::_set_debug(1) if $ENV{EV_WS_DEBUG};
     my $to = EV::timer(10, 0, sub { diag "Timeout!"; EV::break });
     EV::run;
 
-    ok($no_crash, "no crash after send_fragment + close without final");
     ok($srv_close_fired, "server on_close fired for mid-fragment close");
 }
 

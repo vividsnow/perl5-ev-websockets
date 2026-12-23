@@ -429,7 +429,8 @@ sub raw_upgrade {
             on_error   => sub { $failed = 1; delete $keep{cli}; EV::break },
         );
     };
-    ok(1, "connect() with a ws://[::1] bracket URL did not crash");
+    ok($conn || $@ =~ /Failed to initiate/, "connect() accepts a ws://[::1] bracket URL")
+        or diag $@;
 
     SKIP: {
         skip "IPv6 client connect unavailable in this environment", 1 unless $conn;

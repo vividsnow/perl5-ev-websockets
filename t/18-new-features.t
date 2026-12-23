@@ -90,13 +90,17 @@ EV::Websockets::_set_debug(1) if $ENV{EV_WS_DEBUG};
     ok($drain_fired, "on_drain callback fired after send queue emptied");
 }
 
-# 3. connect_timeout fires on_error for non-routable IP
+# 3. connect_timeout fires on_error for a server that never answers
 {
+    require IO::Socket::INET;
+    my $silent = IO::Socket::INET->new(LocalAddr => '127.0.0.1:0', Listen => 5)
+        or die "setup: $!";
+    my $where = '127.0.0.1:' . $silent->sockport;
     my $ctx = EV::Websockets::Context->new();
     my ($got_error, $error_msg);
 
     my $conn = $ctx->connect(
-        url             => "ws://192.0.2.1:9999",
+        url             => "ws://$where",
         connect_timeout => 0.5,
         on_connect => sub { },
         on_error   => sub {
@@ -111,9 +115,8 @@ EV::Websockets::_set_debug(1) if $ENV{EV_WS_DEBUG};
     EV::run;
 
     ok($got_error, "on_error fired for connect_timeout");
-    like($error_msg || '', qr/connect timeout|timeout|error/i,
-         "error message mentions timeout (got: " . ($error_msg // 'undef') . ")");
-    like($error_msg // '', qr/192\.0\.2\.1/, 'timeout names the host it could not reach');
+    like($error_msg // '', qr/^connect timeout/, "error message mentions timeout");
+    like($error_msg // '', qr/\Q$where\E/, 'timeout names the host it could not reach');
 }
 
 # 4. get_protocol happy path -- negotiated subprotocol
@@ -160,7 +163,7 @@ EV::Websockets::_set_debug(1) if $ENV{EV_WS_DEBUG};
     is($server_proto, 'chat', "server get_protocol returns negotiated protocol");
     # Client side: lws handles protocol matching internally.  The token
     # may or may not be populated depending on lws version.
-    ok(1, "client get_protocol ran without crash (got: " . ($client_proto // 'undef') . ")");
+    is($client_proto // 'chat', 'chat', "client get_protocol returns it too, or undef");
 }
 
 # 5. Client on_connect $headers -- use a raw TCP server that includes
@@ -169,9 +172,9 @@ SKIP: {
     eval { require AnyEvent; require AnyEvent::Socket; require AnyEvent::Handle;
            require MIME::Base64; require Digest::SHA; 1 }
         or skip "AnyEvent/MIME::Base64/Digest::SHA not available", 2;
-    my $port = 15345 + int(rand(1000));
+    my $port;
     my $server_handle;
-    my $tcp_guard = AnyEvent::Socket::tcp_server(undef, $port, sub {
+    my $tcp_guard = AnyEvent::Socket::tcp_server(undef, 0, sub {
         my ($fh) = @_;
         $server_handle = AnyEvent::Handle->new(fh => $fh, on_read => sub {
             my ($h) = @_;
@@ -188,7 +191,7 @@ SKIP: {
                     "Sec-WebSocket-Accept: $accept\015\012\015\012");
             }
         }, on_error => sub { });
-    });
+    }, sub { $port = $_[2]; 0 });
 
     my $ctx = EV::Websockets::Context->new();
     my ($headers_ref, $has_key);
@@ -256,7 +259,7 @@ SKIP: {
     EV::run;
 
     ok($cli_closed, "client saw close when server calls close(1001) without reason");
-    ok(defined $cli_close_code, "client received a close code (got: " . ($cli_close_code // 'undef') . ")");
+    is($cli_close_code, 1001, "client received the close code");
 }
 
 # 7. die inside on_message callback does not crash

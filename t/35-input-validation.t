@@ -42,6 +42,14 @@ my $ctx = EV::Websockets::Context->new();
     eval { $ctx->connect(url => "ws://[::1]:notaport/", %cb, on_error => sub { }) };
     like($@, qr/invalid port 'notaport'/, 'connect() with an unparseable IPv6 port croaks');
 
+    for my $url ('ws:///path', 'ws://:80/', 'ws://?x=1') {
+        eval { $ctx->connect(url => $url, %cb, on_error => sub { }) };
+        like($@, qr/no host in url/, "connect(url => '$url') croaks");
+    }
+
+    eval { $ctx->listen(port => 0, ssl_cert => $0, ssl_key => $0, %cb) };
+    like($@, qr/check ssl_cert/, 'listen() with a bad certificate says so');
+
     eval { $ctx->connect(url => "ws://127.0.0.1:1/", protocol => [], %cb, on_error => sub { }) };
     like($@, qr/not a reference/, 'connect(protocol => []) croaks');
     eval { $ctx->listen(protocol => {}, port => 0, %cb) };
@@ -98,7 +106,7 @@ my $ctx = EV::Websockets::Context->new();
         %cb, on_error => sub { }); 1 };
     ok($zero_ok, 'connect(connect_timeout => 0) disables the deadline quietly') or diag $@;
 
-    my $held = IO::Socket::INET->new(LocalAddr => '127.0.0.1:0', Listen => 1,
+    my $held = IO::Socket::INET->new(LocalAddr => '0.0.0.0:0', Listen => 1,
         Proto => 'tcp', ReuseAddr => 0) or die "setup: $!";
     my $held_port = $held->sockport;
     eval { $ctx->listen(port => $held_port, %cb) };

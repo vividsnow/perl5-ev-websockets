@@ -20,6 +20,17 @@ sub pair {
     return ($s, $p);
 }
 
+# lws 5.1 keeps a socket it has shut down until the peer hangs up too.
+sub hang_up_at_eof {
+    my ($peer) = @_;
+    return EV::io($peer, EV::READ, sub {
+        my $n = sysread $peer, my $buf, 4096;
+        return if !defined $n || $n;
+        $_[0]->stop;
+        close $peer;
+    });
+}
+
 sub run_until {
     my ($cond, $max) = @_;
     my $end  = EV::time + ($max || 10);
@@ -99,8 +110,11 @@ sub adopt_and_lose {
 
 for (
     ['the peer leaves'        => sub { close $_[0] }],
-    ['the peer sends garbage' => sub { syswrite $_[0], "hello\r\n\r\n" }],
-    ['a plain HTTP request'   => sub { syswrite $_[0], "GET / HTTP/1.1\r\nHost: x\r\n\r\n" }],
+    ['the peer sends garbage' => sub { syswrite $_[0], "hello\r\n\r\n"; hang_up_at_eof($_[0]) }],
+    ['a plain HTTP request'   => sub {
+        syswrite $_[0], "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        hang_up_at_eof($_[0]);
+    }],
 ) {
     my ($name, $act) = @$_;
     my ($sock, $peer) = pair();
@@ -111,7 +125,7 @@ for (
         on_close   => sub { push @saw, 'close' },
         on_error   => sub { push @saw, "error: $_[1]"; $state = $_[0]->state; $open = fd_is_open($fd) },
     );
-    $act->($peer);
+    my $watcher = $act->($peer);
     run_until(sub { @saw });
     run_until(sub { 0 }, 0.05);
     is_deeply(\@saw, ['error: handshake failed'], "$name before the handshake: one on_error");
@@ -146,24 +160,46 @@ for (
 }
 
 # Inside adopt() a failure is the croak, and only that.
+(my $keyless = $upgrade) =~ s/Sec-WebSocket-Key.*?\r\n//;
 {
     my ($sock, $peer) = pair();
     my $fd = fileno $sock;
     my @saw;
-    (my $keyless = $upgrade) =~ s/Sec-WebSocket-Key.*?\r\n//;
+    my $watcher = hang_up_at_eof($peer);
     eval {
         $ctx->adopt(fh => $sock, initial_data => $keyless,
             map { my $n = $_; ("on_$n" => sub { push @saw, $n }) } qw(connect close error));
     };
     like($@, qr/Failed to adopt socket/, 'a handshake rejected inside adopt() croaks');
+    run_until(sub { !fd_is_open($fd) });
     is_deeply(\@saw, [], '... and calls nothing');
     is(fileno($sock), undef, '... and leaves no handle on the closed descriptor');
     ok(!fd_is_open($fd), '... which is closed');
 }
 
+# A refused socket that lws still holds must not take the next one with it.
+{
+    {
+        my ($sock, $peer) = pair();
+        eval { $ctx->adopt(fh => $sock, initial_data => $keyless) };
+    }
+    my ($sock, $peer) = pair();
+    my @saw;
+    my $conn = eval {
+        $ctx->adopt(fh => $sock, initial_data => $upgrade,
+            on_connect => sub { push @saw, 'connect' });
+    };
+    is($@, '', 'adopt() works right after one that croaked');
+    run_until(sub { 0 }, 0.05);
+    is_deeply(\@saw, ['connect'], '... the handshake is done');
+    is($conn && $conn->state, 'connected', '... and the connection stays');
+    $conn->abort if $conn;
+}
+
 {
     my ($sock, $peer) = pair();
     my @saw;
+    my $watcher = hang_up_at_eof($peer);
     my $conn = eval {
         $ctx->adopt(fh => $sock, initial_data => $upgrade . $masked_close,
             map { my $n = $_; ("on_$n" => sub { push @saw, $n }) } qw(connect close error));
@@ -190,6 +226,7 @@ for (
     my ($sock, $peer) = pair();
     my @saw;
     my $c2 = EV::Websockets::Context->new;
+    my $watcher = hang_up_at_eof($peer);
     my $conn = eval {
         $c2->adopt(fh => $sock, initial_data => $upgrade . $masked_close,
             on_connect => sub { push @saw, 'connect' },

@@ -7,8 +7,14 @@ Revision history for EV::Websockets
           and reports an unfinished handshake through on_error
         - Invalid options, headers, URLs and proxies croak, unknown options
           warn, and uppercase *_PROXY variables are honoured
-        - Fixes for callbacks reusing one variable, connect timeouts, and
-          destroying a context or connection explicitly or from a callback
+        - ssl_verify => undef verifies the certificate (it used to disable the
+          check), and connect errors name the URL
+        - close() after a message over 64 KB no longer loses data or the Close
+          frame; on_drain and send_queue_size count data still being written
+        - Paused connections and slow uploads are not dropped after 50 seconds
+        - Fixes for callbacks reusing one variable, event loops nested in
+          on_message, connect timeouts, libwebsockets 5.1, and destroying a
+          context or connection explicitly or from a callback
 
 0.10    2026-07-22
         - Plain HTTP to a listener is answered 426 and closed (it used to hang)

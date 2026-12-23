@@ -39,6 +39,7 @@ typedef struct ev_ws_server_s {
     SV* on_handshake;
     HV* response_headers; /* headers to inject into upgrade response */
     size_t max_message_size;
+    int tls;
     char* protocol_name;
     struct lws_protocols vhost_protocols[2];
 } ev_ws_server_t;
@@ -123,7 +124,9 @@ struct ev_ws_conn_s {
     /* Send queue */
     ev_ws_send_t* send_head;
     ev_ws_send_t* send_tail;
-    size_t send_queue_bytes;
+    size_t send_queue_bytes; /* includes writing */
+    size_t writing;          /* last message given to lws, until it is out */
+    int drain_due;           /* something was sent since the last on_drain */
 
     /* Adopted handle, until register_adoption() hands it to the wsi */
     SV* adopted_fh;
@@ -151,8 +154,8 @@ struct ev_ws_conn_s {
     int closed;      /* came up and went down again: on_close was due */
     int connect_timed_out; /* timeout already reported; later error/close
                               from the requested kill are not re-emitted */
-    int pause_recv_pending; /* pause_recv called before establishment; the
-                               pause applies at ESTABLISHED instead */
+    int paused;      /* by pause_recv; applied at ESTABLISHED if set earlier */
+    double validated; /* loop time of the last refresh by received data */
 
     /* Peer's close code/reason, stashed on WS_PEER_INITIATED_CLOSE (CLOSED
        itself carries none) and delivered to on_close */
@@ -168,6 +171,9 @@ static ev_ws_ctx_t destroyed_ctx;
 static ev_ws_conn_t destroyed_conn;
 
 #define EV_WS_PROTOCOL_NAME "ev-websockets"
+
+#define RECV_BUF_KEEP 65536      /* a larger receive buffer is not kept */
+#define VALIDITY_REFRESH 15      /* s; lws pings after 40 and hangs up after 50 */
 
 /* Extensions support (compression) */
 #ifdef LWS_HAS_EXTENSIONS
@@ -273,6 +279,22 @@ static void capture_request_headers(struct lws *wsi, HV *hv) {
                        request_hdrs[i].name, request_hdrs[i].nlen);
 }
 
+/* warn() from inside an lws callback: a $SIG{__WARN__} handler that dies must
+   not unwind through lws, so go through an eval. */
+static void cb_warn(SV* what, SV* detail) {
+    dSP;
+    ENTER;
+    SAVETMPS;
+    PUSHMARK(SP);
+    XPUSHs(sv_2mortal(what));
+    XPUSHs(detail ? sv_mortalcopy(detail) : &PL_sv_no);
+    PUTBACK;
+    call_pv("EV::Websockets::_warn", G_VOID | G_DISCARD | G_EVAL);
+    sv_setsv(ERRSV, &PL_sv_undef);
+    FREETMPS;
+    LEAVE;
+}
+
 /* Inject all key/value pairs from an HV as HTTP headers via lws.
    Returns -1 if lws rejected a header; callers abort the handshake. */
 static int inject_headers(struct lws *wsi, HV *hv,
@@ -291,15 +313,15 @@ static int inject_headers(struct lws *wsi, HV *hv,
         if (!SvOK(val_sv))
             continue;
         if (SvROK(val_sv) && !SvAMAGIC(val_sv)) {
-            warn("EV::Websockets: header '%.*s' value must be a string, not a reference; skipped",
-                 (int)klen, key);
+            cb_warn(newSVpvf("header '%.*s' value must be a string, not a reference; skipped",
+                             (int)klen, key), NULL);
             continue;
         }
         val = SvPV(val_sv, vlen);
         if (memchr(key, '\r', klen) || memchr(key, '\n', klen) ||
             memchr(val, '\r', vlen) || memchr(val, '\n', vlen)) {
-            warn("EV::Websockets: header '%.*s' contains CR or LF, skipped",
-                 (int)klen, key);
+            cb_warn(newSVpvf("header '%.*s' contains CR or LF, skipped",
+                             (int)klen, key), NULL);
             continue;
         }
         memcpy(kbuf, key, klen);
@@ -534,8 +556,8 @@ static SV* get_conn_sv(ev_ws_conn_t* conn) {
         PUTBACK;                                            \
         sv_setsv(ERRSV, &PL_sv_undef);                      \
         call_sv(_emit_cb, G_DISCARD | G_EVAL);              \
-        if (SvTRUE(ERRSV))                                  \
-            warn("EV::Websockets: exception in " label ": %s", SvPV_nolen(ERRSV)); \
+        if (SvROK(ERRSV) || SvTRUE(ERRSV))                  \
+            cb_warn(newSVpvs("exception in " label ": "), ERRSV); \
         FREETMPS;                                           \
         LEAVE;                                              \
         conn_unref(conn);                                   \
@@ -607,6 +629,23 @@ static void emit_message(ev_ws_conn_t* conn, const char* data, size_t len, int i
     EMIT_END(conn, "message handler");
 }
 
+/* Deliver the buffered message. It leaves conn first, so that a loop run by
+   the handler can receive the next one. The caller holds a conn ref. */
+static void deliver_message(ev_ws_conn_t* conn) {
+    char* buf = conn->recv_buf;
+    size_t len = conn->recv_len, alloc = conn->recv_alloc;
+    conn->recv_buf = NULL;
+    conn->recv_len = conn->recv_alloc = 0;
+    conn->recv_complete = 0;
+    emit_message(conn, buf ? buf : "", len, conn->recv_is_binary, 1);
+    if (conn->recv_buf || alloc > RECV_BUF_KEEP) {
+        Safefree(buf);
+    } else {
+        conn->recv_buf = buf;
+        conn->recv_alloc = alloc;
+    }
+}
+
 /* Deliver buffered, fully-received messages once an lws service call has
    drained all currently-available input. The receive path reassembles a
    message across callbacks (necessary because permessage-deflate inflates one
@@ -623,15 +662,10 @@ static void flush_recv_messages(ev_ws_ctx_t* ctx) {
         ev_ws_conn_t* next = conn->flush_next;
         conn->flush_next = NULL;
         conn->on_flush = 0;
-        if (conn->magic == EV_WS_CONN_MAGIC && conn->recv_complete) {
-            /* recv_complete (not recv_len>0): a zero-length message is a valid
-               complete message and must still be delivered. */
-            emit_message(conn, conn->recv_buf ? conn->recv_buf : "", conn->recv_len, conn->recv_is_binary, 1);
-            if (conn->magic == EV_WS_CONN_MAGIC) {
-                conn->recv_len = 0;
-                conn->recv_complete = 0;
-            }
-        }
+        /* recv_complete (not recv_len>0): a zero-length message is a valid
+           complete message and must still be delivered. */
+        if (conn->recv_complete)
+            deliver_message(conn);
         conn_unref(conn); /* release the flush-list ref */
         conn = next;
     }
@@ -839,11 +873,26 @@ static void free_server_svs(ev_ws_server_t* srv) {
     }
 }
 
+/* Stop reading. The peer's PONGs go unread too, so keep telling lws that the
+   connection is alive, or it hangs up; repeated from LWS_CALLBACK_TIMER. */
+static void hold_recv(ev_ws_conn_t* conn) {
+    lws_rx_flow_control(conn->wsi, 0);
+    lws_validity_confirmed(conn->wsi);
+    lws_set_timer_usecs(conn->wsi, VALIDITY_REFRESH * LWS_US_PER_SEC);
+}
+
+static void free_send_queue(ev_ws_conn_t* conn) {
+    ev_ws_send_t* send;
+    while ((send = conn->send_head)) {
+        conn->send_head = send->next;
+        Safefree(send);
+    }
+    conn->send_tail = NULL;
+    conn->send_queue_bytes = conn->writing = 0;
+}
+
 /* Free a connection's resources (not the struct itself) */
 static void free_conn_resources(ev_ws_conn_t* conn) {
-    ev_ws_send_t* send;
-    ev_ws_send_t* next_send;
-
     DEBUG_LOG("Freeing connection resources: conn=%p", conn);
 
     stop_connect_timer(conn);
@@ -873,13 +922,7 @@ static void free_conn_resources(ev_ws_conn_t* conn) {
 
     if (conn->recv_buf) { Safefree(conn->recv_buf); conn->recv_buf = NULL; conn->recv_alloc = 0; }
 
-    for (send = conn->send_head; send != NULL; send = next_send) {
-        next_send = send->next;
-        Safefree(send);
-    }
-    conn->send_head = NULL;
-    conn->send_tail = NULL;
-    conn->send_queue_bytes = 0;
+    free_send_queue(conn);
 }
 
 static void conn_ref(ev_ws_conn_t* conn) {
@@ -942,6 +985,7 @@ static void queue_send(ev_ws_conn_t* conn, const char* data, size_t len, enum lw
         conn->send_tail = send;
     }
     conn->send_queue_bytes += len;
+    conn->drain_due = 1;
 
     if (was_empty && conn->wsi) {
         lws_callback_on_writable(conn->wsi);
@@ -1223,16 +1267,16 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                 sv_setsv(ERRSV, &PL_sv_undef);
                 count = call_sv(srv->on_handshake, G_SCALAR | G_EVAL);
                 SPAGAIN;
-                if (SvTRUE(ERRSV)) {
-                    warn("EV::Websockets: exception in on_handshake: %s", SvPV_nolen(ERRSV));
+                if (SvROK(ERRSV) || SvTRUE(ERRSV)) {
                     if (count) (void)POPs;
                     PUTBACK;
+                    cb_warn(newSVpvs("exception in on_handshake: "), ERRSV);
                     FREETMPS;
                     LEAVE;
                     return -1;
                 }
                 result = count ? POPs : &PL_sv_undef;
-                if (!SvTRUE(result)) {
+                if (!SvROK(result) && !SvTRUE(result)) {
                     PUTBACK;
                     FREETMPS;
                     LEAVE;
@@ -1292,12 +1336,15 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                 if (conn->closing)
                     break;
                 conn->connected = 1;
-                if (conn->pause_recv_pending) {
-                    conn->pause_recv_pending = 0;
-                    lws_rx_flow_control(wsi, 0);
-                }
+                if (conn->paused)
+                    hold_recv(conn);
                 emit_connect(conn);
             }
+            break;
+
+        case LWS_CALLBACK_TIMER:
+            if (conn && conn->magic == EV_WS_CONN_MAGIC && conn->paused && !conn->closing)
+                hold_recv(conn);
             break;
 
         case LWS_CALLBACK_ADD_HEADERS: {
@@ -1344,6 +1391,15 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                 int is_binary = lws_frame_is_binary(wsi);
                 DEBUG_LOG("Received data (reason %d): len=%zu final=%d binary=%d", (int)reason, len, is_final, is_binary);
 
+                /* lws counts only a PONG as life, and none can arrive in the
+                   middle of a long frame. Not while sends are pending: a peer
+                   that never reads must still time out. */
+                if (ctx && !conn->closing && conn->send_queue_bytes == 0 &&
+                    ev_now(ctx->loop) - conn->validated > VALIDITY_REFRESH) {
+                    conn->validated = ev_now(ctx->loop);
+                    lws_validity_confirmed(wsi);
+                }
+
                 if (lws_is_first_fragment(wsi)) {
                     /* A new message begins. If a completed message is still
                        buffered, deliver it first: with permessage-deflate lws
@@ -1352,12 +1408,12 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                        than treat every final callback as a whole message. */
                     if (conn->recv_complete) {
                         conn_ref(conn);
-                        emit_message(conn, conn->recv_buf ? conn->recv_buf : "", conn->recv_len, conn->recv_is_binary, 1);
-                        /* Freed, or only our guard ref remains (the handler
-                           dropped every outside ref): either way the new
-                           fragment has no delivery path, so stop here instead
-                           of accumulating into freed memory below. */
-                        if (conn->magic != EV_WS_CONN_MAGIC || conn->refcnt == 1 || conn->aborted) {
+                        deliver_message(conn);
+                        /* Only our guard ref remains (the handler dropped
+                           every outside ref): the new fragment has no
+                           delivery path, so stop here instead of accumulating
+                           into freed memory below. */
+                        if (conn->refcnt == 1 || conn->aborted) {
                             conn_unref(conn);
                             break;
                         }
@@ -1429,6 +1485,9 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
             if (conn && conn->magic == EV_WS_CONN_MAGIC && !conn->aborted) {
                 ev_ws_send_t* send;
                 int n;
+                /* lws calls back only once it has flushed what it buffered */
+                conn->send_queue_bytes -= conn->writing;
+                conn->writing = 0;
                 while (conn->send_head) {
                     send = conn->send_head;
                     DEBUG_LOG("Writing data: len=%zu mode=%d", send->len, (int)send->write_mode);
@@ -1448,19 +1507,24 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                     if (conn->send_head == NULL) {
                         conn->send_tail = NULL;
                     }
-                    conn->send_queue_bytes -= send->len;
+                    conn->writing = send->len;
                     Safefree(send);
 
+                    /* Choked: lws may hold the rest of the message, and
+                       closing now would lose it and the Close frame. */
                     if (lws_send_pipe_choked(wsi)) {
                         lws_callback_on_writable(wsi);
-                        break;
+                        return 0;
                     }
+                    conn->send_queue_bytes -= conn->writing;
+                    conn->writing = 0;
                 }
-                if (conn->closing && conn->send_head == NULL) {
+                if (conn->closing) {
                     DEBUG_LOG("Closing connection via writeable callback");
                     return -1;
                 }
-                if (conn->send_head == NULL) {
+                if (conn->drain_due) {
+                    conn->drain_due = 0;
                     emit_drain(conn); /* self-guards on a registered on_drain */
                 }
             }
@@ -1502,6 +1566,14 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                     conn->peer_close_has_reason = 0;
                 }
                 conn->peer_close_seen = 1;
+                /* lws 5.1 can wait 15 s for the peer to hang up before CLOSED.
+                   Take no more data, once a message that came along is
+                   delivered and perhaps answered. */
+                conn_ref(conn);
+                if (conn->recv_complete && !conn->aborted)
+                    deliver_message(conn);
+                conn->closing = 1;
+                conn_unref(conn);
             }
             break;
 
@@ -1536,6 +1608,7 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                 conn->connected = 0;
                 conn->closed = was_connected;
                 conn->wsi = NULL;
+                free_send_queue(conn);
                 unlink_conn(conn);
                 conn_ref(conn);
                 /* on_close only for a connection the user saw connect: lws
@@ -1548,12 +1621,9 @@ static int ws_callback(struct lws* wsi, enum lws_callback_reasons reason,
                        and the close arrive in the same lws service pass (delivery is
                        otherwise deferred to flush_recv_messages, which runs after the
                        service returns -- i.e. after this CLOSED callback). */
-                    if (conn->recv_complete) {
-                        emit_message(conn, conn->recv_buf ? conn->recv_buf : "", conn->recv_len, conn->recv_is_binary, 1);
-                        if (conn->magic == EV_WS_CONN_MAGIC) { conn->recv_len = 0; conn->recv_complete = 0; }
-                    }
-                    if (conn->magic == EV_WS_CONN_MAGIC)
-                        emit_close(conn, close_code, close_reason);
+                    if (conn->recv_complete)
+                        deliver_message(conn);
+                    emit_close(conn, close_code, close_reason);
                 }
                 conn_unref(conn);
                 conn_unref(conn); /* drop wsi ref */
@@ -1692,6 +1762,11 @@ BOOT:
     I_EV_API("EV::Websockets");
     lws_set_log_level(LLL_ERR | LLL_WARN, NULL);
 }
+
+void
+_warn(SV* what, SV* detail);
+CODE:
+    warn("EV::Websockets: %" SVf "%" SVf, SVfARG(what), SVfARG(detail));
 
 void
 _set_debug(int enable);
@@ -1976,11 +2051,12 @@ CODE:
         croak("URL must start with ws:// or wss://");
     }
 
-    path_start = strchr(host, '/');
+    path_start = strpbrk(host, "/?");
     if (path_start) {
-        /* Allocate separate path string */
-        Newx(path, strlen(path_start) + 1, char);
-        strcpy(path, path_start);
+        size_t pathlen = strlen(path_start);
+        Newx(path, pathlen + 2, char);
+        path[0] = '/'; /* ws://host?query has none */
+        memcpy(path + (*path_start == '?'), path_start, pathlen + 1);
         *path_start = '\0';  /* Terminate host */
     } else {
         Newx(path, 2, char);
@@ -2057,6 +2133,11 @@ CODE:
             }
         }
     }
+    if (*host == '\0') {
+        Safefree(url_copy); Safefree(path); Safefree(host_header);
+        free_cb_svs(on_connect, on_message, on_close, on_error, on_pong, on_drain, NULL);
+        croak("connect: no host in url");
+    }
 
     Newxz(RETVAL, 1, ev_ws_conn_t);
     RETVAL->magic = EV_WS_CONN_MAGIC;
@@ -2121,6 +2202,8 @@ CODE:
     conn_unref(RETVAL); /* drop sentinel */
 
     if (connect_timeout > 0) {
+        /* Count from now, not from when the loop last looked at the clock */
+        connect_timeout += ev_time() - ev_now(self->loop);
         ev_timer_init(&RETVAL->connect_timer, connect_timeout_cb, connect_timeout, 0.);
         RETVAL->connect_timer.data = (void*)RETVAL;
         ev_timer_start(self->loop, &RETVAL->connect_timer);
@@ -2319,6 +2402,7 @@ CODE:
     info.options = 0;
 
     if (ssl_cert && *ssl_cert && ssl_key && *ssl_key) {
+        srv->tls = 1;
         info.ssl_cert_filepath = ssl_cert;
         info.ssl_private_key_filepath = ssl_key;
         if (ssl_ca && *ssl_ca)
@@ -2331,11 +2415,13 @@ CODE:
     if (vh == NULL) {
         /* lws clobbers errno on some failure paths, so disambiguate directly. */
         const char* why = "";
-        if (port < 1024 && geteuid() != 0)
+        if (port > 0 && port < 1024 && geteuid() != 0)
             why = ": permission denied (ports < 1024 usually require root)";
         else if (port_held_on_family(AF_INET, port) ||
                  port_held_on_family(AF_INET6, port))
             why = ": address already in use";
+        else if (info.ssl_cert_filepath)
+            why = ": check ssl_cert, ssl_key and ssl_ca";
         free_server_svs(srv);
         if (srv->protocol_name) Safefree(srv->protocol_name);
         Safefree(srv);
@@ -2505,14 +2591,21 @@ CODE:
     link_conn(self, RETVAL);
 
     {
-        struct lws_vhost *vh = lws_get_vhost_by_name(self->lws_ctx, "server");
+        const char *vname = "server";
+        struct lws_vhost *vh = lws_get_vhost_by_name(self->lws_ctx, vname);
+        ev_ws_server_t *srv = vh ? (ev_ws_server_t *)lws_get_vhost_user(vh) : NULL;
+        if (srv && srv->tls) {
+            /* A TLS listener's vhost would expect TLS on the adopted socket */
+            vname = "ev-websockets-adopt";
+            vh = lws_get_vhost_by_name(self->lws_ctx, vname);
+        }
         if (!vh) {
             /* Auto-create a server vhost for adoption (no listener needed) */
             struct lws_context_creation_info vinfo;
             memset(&vinfo, 0, sizeof(vinfo));
             vinfo.port = CONTEXT_PORT_NO_LISTEN_SERVER;
             vinfo.protocols = protocols;
-            vinfo.vhost_name = "server";
+            vinfo.vhost_name = vname;
             vh = lws_create_vhost(self->lws_ctx, &vinfo);
         }
         if (!vh) {
@@ -2547,6 +2640,9 @@ CODE:
         self->service_depth--;
         if (alive) {
             self->alive_flag = prev_flag;
+            /* lws 5.1 can refuse a socket yet hold it until the peer hangs up */
+            if (!wsi && RETVAL->wsi)
+                lws_set_wsi_user(RETVAL->wsi, NULL);
             RETVAL->wsi = wsi;
         } else if (prev_flag) {
             *prev_flag = 0;
@@ -2703,6 +2799,12 @@ CODE:
     SV* val = NULL;
     if (self->magic == EV_WS_CONN_MAGIC && self->wsi)
         val = hdr_to_sv(self->wsi, WSI_TOKEN_PROTOCOL);
+    if (val && !self->url) {
+        /* On a server the header is the client's offer, not the choice */
+        const struct lws_protocols *chosen = lws_get_protocol(self->wsi);
+        if (chosen && chosen->name)
+            sv_setpv(val, chosen->name);
+    }
     RETVAL = val ? val : newSV(0);
 }
 OUTPUT:
@@ -2748,10 +2850,11 @@ CODE:
 {
     if (self->magic != EV_WS_CONN_MAGIC || !self->wsi)
         return;
+    if (self->paused || self->closing)
+        return;
+    self->paused = 1;
     if (self->connected)
-        lws_rx_flow_control(self->wsi, 0);
-    else if (!self->closing)
-        self->pause_recv_pending = 1;
+        hold_recv(self);
 }
 
 void
@@ -2760,10 +2863,14 @@ CODE:
 {
     if (self->magic != EV_WS_CONN_MAGIC || !self->wsi)
         return;
-    if (self->connected)
+    if (!self->paused)
+        return;
+    self->paused = 0;
+    if (self->connected) {
+        lws_set_timer_usecs(self->wsi, LWS_SET_TIMER_USEC_CANCEL);
+        lws_validity_confirmed(self->wsi);
         lws_rx_flow_control(self->wsi, 1);
-    else
-        self->pause_recv_pending = 0;
+    }
 }
 
 void

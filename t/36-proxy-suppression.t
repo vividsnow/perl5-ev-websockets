@@ -43,14 +43,17 @@ sub _stub_dial {
     my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1:0',
         Listen => 5, ReuseAddr => 1) or die $!;
     my $pport = $srv->sockport;
-    my ($hits, $wire) = (0, "");
+    my ($hits, $wire, $r) = (0, "");
     my $w = EV::io($srv, EV::READ, sub {
         my $c = $srv->accept or return;
         $hits++;
-        sysread($c, my $b, 65536);
-        $wire .= $b if defined $b;
-        print $c "HTTP/1.1 500 nope\r\n\r\n";
-        close $c;
+        $r = EV::io($c, EV::READ, sub {
+            undef $r;
+            sysread($c, my $b, 65536);
+            $wire .= $b if defined $b;
+            print $c "HTTP/1.1 500 nope\r\n\r\n";
+            close $c;
+        });
     });
     my $ctx = $mkctx->($pport);
     my $t0 = EV::timer(0.1, 0, sub {

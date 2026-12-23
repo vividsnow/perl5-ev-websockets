@@ -10,11 +10,11 @@ use AnyEvent::Handle;
 use Socket qw(AF_UNIX SOCK_STREAM PF_UNSPEC); # socketpair() itself is a CORE builtin
 
 # Test adoption of an existing connected socket
-my $port = 13345 + int(rand(1000));
+my $port;
 my $cv = AnyEvent->condvar;
 
 # A simple TCP echo server (not WebSocket, just raw for testing basic adoption)
-my $tcp_server = tcp_server undef, $port, sub {
+my $tcp_server = tcp_server undef, 0, sub {
     my ($fh, $host, $port) = @_;
     my $handle; $handle = AnyEvent::Handle->new(
         fh => $fh,
@@ -25,7 +25,7 @@ my $tcp_server = tcp_server undef, $port, sub {
             $self->push_write($data);
         },
     );
-};
+}, sub { $port = $_[2]; 0 };
 
 # Connect a raw socket (the peer never handshakes; this block covers adopt of a
 # live TCP socket plus clean teardown, while t/21 covers the handshake path)
@@ -102,6 +102,17 @@ my $keyless_upgrade =
     . "Connection: Upgrade\r\n\r\n";
 my $masked_close_1000 = "\x88\x82\x12\x34\x56\x78\x11\xdc";
 
+# lws 5.1 keeps a socket it has shut down until the peer hangs up too.
+sub hang_up_at_eof {
+    my ($peer) = @_;
+    return EV::io($peer, EV::READ, sub {
+        my $n = sysread $peer, my $buf, 4096;
+        return if !defined $n || $n;
+        $_[0]->stop;
+        close $peer;
+    });
+}
+
 # A keyless Upgrade fed to adopt() (broken client/probe) cleanly croaks
 # instead of crashing in synchronous teardown. Forked so a regression
 # crashes the child, not the suite.
@@ -139,10 +150,12 @@ my $masked_close_1000 = "\x88\x82\x12\x34\x56\x78\x11\xdc";
         on_error => sub {});
     my $n = fileno($a);
     syswrite($b, $masked_close_1000) // die "write: $!";
+    my $w = hang_up_at_eof($b);
     my $t0 = EV::timer(2, 0, sub { EV::break });
     EV::run;
     is($closed, 1, 'adopted conn closed on peer close frame');
     is($c1->state, 'closed', '... and reports closed');
+    undef $w;
     close $b;
     socketpair(my $c, my $d, AF_UNIX, SOCK_STREAM, PF_UNSPEC)
         or die "socketpair: $!";
@@ -174,6 +187,7 @@ my $masked_close_1000 = "\x88\x82\x12\x34\x56\x78\x11\xdc";
                 },
                 on_error => sub {});
             syswrite($b, $masked_close_1000) // POSIX::_exit(2);
+            my $w = hang_up_at_eof($b);
             my $t0 = EV::timer(5, 0, sub { EV::break });
             EV::run;
             POSIX::_exit($err =~ /already adopted/ ? 0 : 1);

@@ -12,14 +12,12 @@ use Digest::SHA;
 
 EV::Websockets::_set_debug(1) if $ENV{EV_WS_DEBUG};
 
-my $port = 14345 + int(rand(1000));
-
 my $headers_ok = 0;
 my $raw_server_cv = AnyEvent->condvar;
 
-my $raw_port = $port;
+my $raw_port;
 my $server_handle;
-my $raw_server = tcp_server undef, $raw_port, sub {
+my $raw_server = tcp_server undef, 0, sub {
     my ($fh) = @_;
     $server_handle = AnyEvent::Handle->new(fh => $fh, on_read => sub {
         my ($h) = @_;
@@ -36,7 +34,7 @@ my $raw_server = tcp_server undef, $raw_port, sub {
             $raw_server_cv->send;
         }
     }, on_error => sub { warn "Server error: $_[1]" });
-};
+}, sub { $raw_port = $_[2]; 0 };
 
 my $ctx = EV::Websockets::Context->new();
 my $conn = $ctx->connect(

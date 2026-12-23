@@ -270,8 +270,9 @@ Create a WebSocket listener. Returns the port number being listened on
         on_drain    => sub { my ($conn) = @_; ... },
     );
 
-C<protocol> sets the WebSocket subprotocol name advertised by the server vhost.
-Subprotocol names must not contain CR or LF.
+C<protocol> is the only WebSocket subprotocol accepted: a client that offers
+others but not this one is dropped, and without C<protocol> so is a client that
+offers any. Subprotocol names must not contain CR or LF.
 The vhost name C<default> is reserved and will croak if used.
 
 C<ssl_cert> and C<ssl_key> must be given together; supplying only one croaks
@@ -294,7 +295,7 @@ release.
 C<$headers> in C<on_connect> is a hashref of client request headers
 (Path, Host, Origin, Cookie, Authorization, Sec-WebSocket-Protocol,
 User-Agent, X-Forwarded-For).
-C<Path> is the request URI (e.g., C</chat>).
+C<Path> is the request path (e.g., C</chat>), without the query string.
 
 C<headers> is an optional hashref of headers to inject into the HTTP upgrade
 response (e.g., C<Set-Cookie>). Names and values must not contain CR or LF.
@@ -314,8 +315,7 @@ C<"closing"> (i.e. the WebSocket handshake completed and the underlying
 wsi still exists). Conns still in C<"connecting"> and conns already
 C<"closed"> are omitted.
 
-    my @conns = $ctx->connections;
-    $_->send("broadcast!") for @conns;
+    $_->send("broadcast!") for grep { $_->is_connected } $ctx->connections;
 
 =head3 adopt(%options)
 
@@ -487,7 +487,7 @@ Returns the current state as one of:
 
 =item C<"connected"> - open and ready to send/receive
 
-=item C<"closing"> - C<close()> or C<abort()> has been called, or a write failed
+=item C<"closing"> - C<close()> or C<abort()> has been called, the peer has sent a Close frame, or a write failed
 
 =item C<"closed"> - the underlying wsi is gone but the Perl object is still alive
 
@@ -553,7 +553,7 @@ The C<bench/> directory contains latency and throughput benchmarks.
 Typical results on Linux (localhost, 1000 round-trips, 64-byte payload):
 
     EV::Websockets          ~10us avg,  ~97k msg/s  (C/libwebsockets)
-    Net::WebSocket::EVx     ~10us avg,  ~96k msg/s  (C/wslay)
+    Net::WebSocket::EVx     ~10us avg,  ~96k msg/s  (C/wslay, server only)
     Mojolicious             ~83us avg,  ~12k msg/s  (Pure Perl)
     Net::Async::WebSocket  ~141us avg,   ~7k msg/s  (Pure Perl)
 
