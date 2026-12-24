@@ -87,12 +87,15 @@ SKIP: {
 }
 
 # --- 3. Failed bind names its cause ----------------------------------------
-SKIP: {
-    skip "must not run as root (bind succeeds)", 4 if $> == 0;
+{
     my $ctx = EV::Websockets::Context->new();
-    my $p = eval { $ctx->listen(port => 1, %cb) };
-    ok($@, 'binding a privileged port croaks');
-    like($@, qr/permission denied/i, "privileged bind names its cause (got: $@)");
+    SKIP: {
+        skip "anyone may bind port 1 here (root, or macOS)", 2
+            if IO::Socket::INET->new(LocalAddr => '0.0.0.0:1', Listen => 1, Proto => 'tcp');
+        my $p = eval { $ctx->listen(port => 1, %cb) };
+        ok($@, 'binding a privileged port croaks');
+        like($@, qr/permission denied/i, "privileged bind names its cause (got: $@)");
+    }
 
     # The wildcard address: BSD lets listen() share a port held on 127.0.0.1
     my $holder = IO::Socket::INET->new(LocalAddr => '0.0.0.0:0', Listen => 5,

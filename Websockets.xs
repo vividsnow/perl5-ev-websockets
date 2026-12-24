@@ -2566,6 +2566,17 @@ CODE:
         croak("Invalid filehandle");
     }
 
+    {   /* A second adopt of the same fd "succeeds", starves one connection
+           and hangs context destroy inside lws. Fail fast instead, before the
+           peer checks: the peer may be gone while we still hold the fd. */
+        char fdkey[32];
+        int fdklen = snprintf(fdkey, 32, "%d", fd);
+        if (adopted_fds && hv_exists(adopted_fds, fdkey, fdklen)) {
+            free_cb_svs(on_connect, on_message, on_close, on_error, on_pong, on_drain, NULL);
+            croak("adopt: file handle is already adopted");
+        }
+    }
+
     {   /* lws happily adopts a pipe (or any fd it can poll) and then takes it
            over -- adopting STDOUT, for instance, breaks the process's stdout.
            getsockname() fails with ENOTSOCK for non-sockets, so use it to fail
@@ -2584,16 +2595,6 @@ CODE:
         if (getpeername(fd, (struct sockaddr*)&ss, &sslen) != 0) {
             free_cb_svs(on_connect, on_message, on_close, on_error, on_pong, on_drain, NULL);
             croak("adopt: file handle is not a connected socket");
-        }
-    }
-
-    {   /* A second adopt of the same fd "succeeds", starves one connection
-           and hangs context destroy inside lws. Fail fast instead. */
-        char fdkey[32];
-        int fdklen = snprintf(fdkey, 32, "%d", fd);
-        if (adopted_fds && hv_exists(adopted_fds, fdkey, fdklen)) {
-            free_cb_svs(on_connect, on_message, on_close, on_error, on_pong, on_drain, NULL);
-            croak("adopt: file handle is already adopted");
         }
     }
 

@@ -210,4 +210,30 @@ sub hang_up_at_eof {
     }
 }
 
+# ... also once the peer is gone, which BSD reports for an AF_UNIX peer that
+# closed and Linux for a TCP peer that reset.
+{
+    require IO::Socket::INET;
+    my $srv = IO::Socket::INET->new(LocalAddr => '127.0.0.1:0', Listen => 1)
+        or die "listen: $!";
+    my $b = IO::Socket::INET->new(PeerAddr => '127.0.0.1:' . $srv->sockport)
+        or die "connect: $!";
+    my $a = $srv->accept or die "accept: $!";
+    my $ctx = EV::Websockets::Context->new();
+    my $err = 'on_close did not run';
+    my $c = $ctx->adopt(fh => $a, initial_data => $valid_upgrade,
+        on_connect => sub {
+            setsockopt($b, Socket::SOL_SOCKET(), Socket::SO_LINGER(), pack('ii', 1, 0));
+            close $b;
+        },
+        on_close => sub {
+            $err = do { local $@; eval { $ctx->adopt(fh => $a, on_error => sub {}) }; $@ };
+            EV::break;
+        },
+        on_error => sub {});
+    my $t = EV::timer(5, 0, sub { EV::break });
+    EV::run;
+    like($err, qr/already adopted/, 'adopt-from-on_close after a reset croaks already-adopted');
+}
+
 done_testing;

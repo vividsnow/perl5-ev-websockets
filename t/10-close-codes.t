@@ -97,8 +97,9 @@ ok(!defined $ir, 'client-initiated: initiator has no reason');
     my @dial_watch; # anchor watchers+sockets past $dial's return
     my $dial; $dial = sub {
         my ($frame) = @_;
-        my $sock = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$port",
-            Blocking => 0) or die $!;
+        my $sock = IO::Socket::INET->new(PeerAddr => "127.0.0.1:$port")
+            or die $!;
+        $sock->blocking(0);
         syswrite($sock, "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
             . "Connection: Upgrade\r\n"
             . "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
