@@ -1,6 +1,7 @@
 ^\.git/
 ^\.github/
 ^\.claude/
+^\.pcg/
 ^\.gitignore
 ^Makefile$
 ^Makefile\.old$

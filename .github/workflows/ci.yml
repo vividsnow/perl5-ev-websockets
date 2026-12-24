@@ -17,12 +17,12 @@ jobs:
 
     steps:
     - name: Checkout EV-Websockets
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         path: EV-Websockets
 
     - name: Checkout Alien-libwebsockets
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: ${{ github.repository_owner }}/perl5-alien-libwebsockets
         path: Alien-libwebsockets
@@ -41,7 +41,7 @@ jobs:
     - name: Install System Dependencies (macOS)
       if: runner.os == 'macOS'
       run: |
-        brew install cmake libev openssl@3
+        brew install cmake libev openssl
 
     - name: Install Perl Dependencies
       run: |
@@ -60,7 +60,7 @@ jobs:
       run: |
         cd Alien-libwebsockets
         if [ "$RUNNER_OS" = "macOS" ]; then
-          OPENSSL_PREFIX=$(brew --prefix openssl@3)
+          OPENSSL_PREFIX=$(brew --prefix openssl)
           export OPENSSL_ROOT_DIR=$OPENSSL_PREFIX
           export CMAKE_PREFIX_PATH=$OPENSSL_PREFIX
           export LDFLAGS="-L$OPENSSL_PREFIX/lib -Wl,-rpath,$OPENSSL_PREFIX/lib"
@@ -73,13 +73,19 @@ jobs:
       run: |
         cd EV-Websockets
         if [ "$RUNNER_OS" = "macOS" ]; then
-          OPENSSL_PREFIX=$(brew --prefix openssl@3)
+          OPENSSL_PREFIX=$(brew --prefix openssl)
           export C_INCLUDE_PATH="${OPENSSL_PREFIX}/include"
           export LIBRARY_PATH="${OPENSSL_PREFIX}/lib"
         fi
         perl Makefile.PL
         make
         make test
+
+    - name: Test under proxy env (hermeticity)
+      if: runner.os == 'Linux' && matrix.perl-version == '5.40'
+      run: |
+        cd EV-Websockets
+        http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 make test
 
     - name: Author tests (xt/)
       if: runner.os == 'Linux' && matrix.perl-version == '5.40'
@@ -88,26 +94,29 @@ jobs:
           Test::Spelling Test::LeakTrace || true
         cd EV-Websockets
         # spelling skips without a speller; autobahn skips without AUTHOR_TESTING
-        prove -lb xt/
+        prove -lb xt/author/
 
   test-freebsd:
     runs-on: ubuntu-latest
     steps:
     - name: Checkout EV-Websockets
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         path: EV-Websockets
 
     - name: Checkout Alien-libwebsockets
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         repository: ${{ github.repository_owner }}/perl5-alien-libwebsockets
         path: Alien-libwebsockets
 
     - name: Test on FreeBSD
       uses: vmactions/freebsd-vm@v1
+      env:
+        ALIEN_BUILD_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
         usesh: true
+        envs: 'ALIEN_BUILD_GITHUB_TOKEN'
         prepare: |
           pkg install -y cmake libev openssl perl5 p5-App-cpanminus p5-EV p5-AnyEvent p5-Net-SSLeay p5-IO-Socket-SSL
         run: |
