@@ -135,5 +135,4 @@ jobs:
           cd EV-Websockets
           perl Makefile.PL
           make
-          LWS_LIB=$(perl -MAlien::libwebsockets -e 'print Alien::libwebsockets->dist_dir . "/lib"')
-          LD_LIBRARY_PATH="$LWS_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" make test
+          make test
