@@ -204,7 +204,8 @@ sub child_status {
     my $cli = EV::Websockets::Context->new();
     my $got = 0;
     my $conn;
-    my $t; $t = EV::timer(5, 0, sub { EV::break });
+    EV::now_update;
+    my $t = EV::timer(5, 0, sub { EV::break });
     $conn = $cli->connect(url => "ws://127.0.0.1:$port/chat",
         on_message => sub {
             $got++;
@@ -225,7 +226,8 @@ sub child_status {
     my $cli = EV::Websockets::Context->new();
     my $got = 0;
     my $conn;
-    my $t; $t = EV::timer(5, 0, sub { EV::break });
+    EV::now_update;
+    my $t = EV::timer(5, 0, sub { EV::break });
     $conn = $cli->connect(url => "ws://127.0.0.1:$port/chat",
         on_message => sub {
             $got++;
